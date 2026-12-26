@@ -1,0 +1,2 @@
+5c11c2f2fd9af429923dbc2bba88acdde353b0fce3c19177f3fc4d33a1a32a06  release/Aothersample.so
+35b7433647c9198ebd3f2e2942afe334b956ccf0830729c8d2eb404548817761  release/Aothersample.exe

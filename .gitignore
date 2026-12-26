@@ -1,0 +1,15 @@
+# build outputs
+*.o
+*.exe
+resampler
+build/
+
+# fetched third-party sources and prefixed libraries
+external/
+deps/
+deps-win32/
+
+# local test files
+*.wav
+*.flac
+*.mp3
