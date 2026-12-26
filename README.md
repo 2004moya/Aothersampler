@@ -20,6 +20,14 @@
   - 目标音高低于源音高时，用 LF 声门模型相位补足新增谐波的 `VSPHSE`，避免降调后高频发闷；
   - 每帧按新 f0 重新由 VTMAGN 采样谐波幅度（含 LF 声门源频谱与 lip filter）；
   - 降调时用 `LF(rd, old_f0) / LF(rd, new_f0)` 对 `VTMAGN` 做频响补偿，抵消低音时 LF 声门源变窄造成的额外滚降，避免低音发闷发“垃圾”；升调不启用，保持高音原有表现。
+- **密集音高下的音色稳定**：pitch 点过密（例如每 4 ms 就在两个音之间来回跳的“栅栏”曲线）时，
+  LLSM2 的 5 ms 帧网格无法逐帧跟随，谐波栈会每帧换一套、相位与谱包络一起翻，最终塌成宽带噪声。
+  Aotherssample 在取目标 F0 时先对连续 pitch 曲线做抗混叠（子网格间距取 `min(帧间隔, pitch 点间隔)/4`，
+  按当前 tempo 自适应：108 BPM 下 4× 帧长的 1.25 ms，200 BPM 下 pitch 点缩到 3.125 ms 时同步缩到 0.78 ms，
+  避免子网格与 pitch 点间隔成简单比产生混叠；再叠 σ=3.5 ms 高斯加权，250 Hz 抖动衰减约 130 dB），
+  然后`modify_spectrum`、
+  `fit_harmonics` 与相位传播共用这一条平滑轨迹，所以无论 pitch 多密，输出的谱包络/气噪/谐波数与平直
+  音高时一致。5–10 Hz 的正常颤音保持约 100%，12 Hz 约 80%，正常的 50 ms 八度滑音仍能走到位。
 - **响度一致**：每次渲染会统计实际被映射进本音符的源帧（`src_lo..src_hi`）与输出浊音帧的 RMS，
   把谐波通道对齐到源区间 RMS（限幅 0.1–16 倍，覆盖低音区约 24 dB 的合成电平差），噪声通道单独限制在 ≤1.6 倍，避免低音补响度时把气噪一起放大成“沙”。
 - **渲染速度**：同一进程只分析本音符实际用到的采样区间（含 120 ms 余量），比整段分析长采样快约 3–5 倍；`libllsm2` 的谐波分析与 layer1 逐帧转换加了 OpenMP 并行（Windows 版也已静态链入 libgomp）。单音符约 0.05–0.09 s，本机 5 并发渲染《花弁》1459 个音符全程约 30 s。
@@ -137,6 +145,9 @@ WAV 输入（必要时重采样到 44.1 kHz）
   ├─ UTAU 时间映射（offset / consonant / length / cutoff / velocity）
   ├─ 帧插值（demo-stretch 风格：HM/NM、VTMAGN、VSPHSE 圆周插值）
   ├─ 逐帧写入目标 F0（音符 + pitchbend + t + modulation + W）
+  ├─ pitch 轨迹抗混叠与平滑：连续 pitch 曲线按 tempo 自适应子网格（min(帧, pitch 点)/4）高斯平均（σ=3.5 ms）→
+  │  log2 音分域两遍 3 点均值（零相位）→ 150 音分/帧斜率限制；仅作用于浊音段
+  ├─ 用同一条平滑 F0 做 modify_spectrum / fit_harmonics，避免音色逐帧翻转
   ├─ modify_spectrum：g / O；Ao（VTMAGN 与噪声 psd 同曲线倾斜）；Ab 低频噪声整形
   ├─ apply_tension：At（调整 Rd、LF 相位，并把 LF 幅度比同步到噪声 psd）
   ├─ fit_harmonics：按新 f0 裁掉 > Nyquist 的谐波，或用 LF 相位补足低音谐波

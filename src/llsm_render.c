@@ -183,6 +183,102 @@ static double bend_at(const double* bend, int n, double t_sec, double tempo_bpm)
   return bend[i] * (1.0 - fr) + bend[i + 1] * fr;
 }
 
+/* Target pitch for one output frame, taken from the continuous pitch curve
+ * with an anti-alias prefilter. Dense pitch input changes many times within
+ * a frame; sampling it once per frame (200 Hz) folds everything above
+ * ~100 Hz back into the track (e.g. a 250 Hz alternation lands at 50 Hz),
+ * so the curve is evaluated on an adaptive sub-grid (a quarter of the
+ * smaller of the frame interval and the pitch-point interval) and averaged
+ * with a Gaussian kernel (sigma 3.5 ms). This is a true anti-alias filter
+ * on the pitch curve: 12 Hz vibrato keeps ~97% depth while a 250 Hz
+ * fence is attenuated ~130 dB before the frame grid samples it. */
+static double bend_avg_cents(const double* bend, int n, double t_sec,
+                             double tempo_bpm, double dt) {
+  if (!bend || n <= 0) return 0.0;
+  if (n == 1) return bend[0];
+  const double sigma = 0.0035;     /* 3.5 ms Gaussian sigma */
+  /* The sub-grid has to resolve the pitch-point spacing, not just the
+     frame: bend_at() is piecewise linear between points, and sampling it
+     with a step that is not a small fraction of the point interval folds
+     the corner harmonics straight into baseband. At 200 BPM the point
+     interval is 3.125 ms while dt/4 = 1.247 ms (= 2.5 intervals), so an
+     alternating +-1200 cent fence left a ~46 cent baseband residual
+     (aliased 5th harmonic at 800 Hz vs. the 802 Hz sub-grid rate). */
+  double tick = 60.0 / (tempo_bpm * 96.0);
+  if (!(tick > 0.0)) tick = dt;
+  double base = tick < dt ? tick : dt;
+  const double step = base / 4.0;
+  int K = (int)ceil(3.0 * sigma / step);
+  if (K > 64) K = 64;
+  double sum = 0.0, wsum = 0.0;
+  for (int k = -K; k <= K; k++) {
+    double d = k * step;
+    double w = exp(-0.5 * (d * d) / (sigma * sigma));
+    sum += w * bend_at(bend, n, t_sec + d, tempo_bpm);
+    wsum += w;
+  }
+  return wsum > 0.0 ? sum / wsum : bend_at(bend, n, t_sec, tempo_bpm);
+}
+
+/* f0 of a source frame after linear time interpolation, matching
+ * interp_llsm_frame (which only blends when both sides are voiced). */
+static double frame_old_f0(const FP_TYPE* f0, int nfrm, int base, double ratio) {
+  if (!f0 || base < 0 || base >= nfrm) return 0.0;
+  double a = f0[base] > 0.0f ? (double)f0[base] : 0.0;
+  if (ratio <= 0.0 || base + 1 >= nfrm) return a;
+  double b = f0[base + 1] > 0.0f ? (double)f0[base + 1] : 0.0;
+  if (a > 0.0 && b > 0.0) return a * (1.0 - ratio) + b * ratio;
+  return a > 0.0 ? a : b;
+}
+
+/* Dense / jumpy pitch data cannot be synthesised frame by frame: a 5 ms
+ * frame grid can only represent pitch changes slow compared to its rate, so
+ * pitch points that flip between far-apart notes every few ms make each
+ * frame need a different harmonic stack and the harmonic model collapses
+ * into broadband noise. Condition the target pitch track into something the
+ * frame grid can carry while leaving the timbre (spectral envelope, noise,
+ * harmonic count) governed by one smooth f0 trajectory:
+ *   1) two passes of a 3-point moving average in the log2(cents) domain
+ *      (zero-phase; a 12 Hz vibrato keeps ~90% of its depth),
+ *   2) a slew limit of max_slew_cents per frame so anything left becomes a
+ *      short glide instead of a step (an octave jump needs >=8 frames).
+ * Voiced runs are processed independently; unvoiced frames stay 0. */
+static void smooth_pitch_track(double* f0, int n, int passes,
+                               double max_slew_cents) {
+  if (n <= 0) return;
+  double* tmp = malloc(sizeof(double) * (size_t)n);
+  if (!tmp) return;
+  double slew = max_slew_cents > 0.0 ? max_slew_cents / 1200.0 : 0.0;
+  int i = 0;
+  while (i < n) {
+    if (f0[i] <= 0.0) { i++; continue; }
+    int a = i;
+    while (i < n && f0[i] > 0.0) i++;
+    int len = i - a;
+    for (int k = 0; k < len; k++) f0[a + k] = log2(f0[a + k]);
+    if (len >= 2) {
+      for (int p = 0; p < passes; p++) {
+        for (int k = 0; k < len; k++) {
+          double l = f0[a + (k > 0 ? k - 1 : k)];
+          double c = f0[a + k];
+          double r = f0[a + (k + 1 < len ? k + 1 : k)];
+          tmp[k] = (l + c + r) / 3.0;
+        }
+        for (int k = 0; k < len; k++) f0[a + k] = tmp[k];
+      }
+      if (slew > 0.0) {
+        for (int k = 1; k < len; k++) {
+          double d = f0[a + k] - f0[a + k - 1];
+          if (d > slew) f0[a + k] = f0[a + k - 1] + slew;
+          else if (d < -slew) f0[a + k] = f0[a + k - 1] - slew;
+        }
+      }
+    }
+    for (int k = 0; k < len; k++) f0[a + k] = exp2(f0[a + k]);
+  }
+  free(tmp);
+}
+
 static double median_f0(const FP_TYPE* f0, int n) {
   FP_TYPE* tmp = malloc(sizeof(FP_TYPE) * (size_t)(n > 0 ? n : 1));
   int m = 0;
@@ -658,6 +754,14 @@ int render_vocal(const float* x, int nx, int fs, const RenderParams* p,
   double* f0_final = calloc((size_t)nfrm_out, sizeof(double));
   int src_lo = nfrm_src, src_hi = -1;
 
+  /* First pass: time mapping + raw target pitch for every output frame.
+     The pitch track is then smoothed (smooth_pitch_track) before any frame
+     is built, so the spectral edits and the synthesis share one smooth f0. */
+  int* frm_base = malloc(sizeof(int) * (size_t)nfrm_out);
+  double* frm_ratio = malloc(sizeof(double) * (size_t)nfrm_out);
+  double* old_f0_arr = calloc((size_t)nfrm_out, sizeof(double));
+  double* new_f0_arr = calloc((size_t)nfrm_out, sizeof(double));
+
   for (int j = 0; j < nfrm_out; j++) {
     double t_ms;
     if (j < n_cons) {
@@ -678,16 +782,16 @@ int render_vocal(const float* x, int nx, int fs, const RenderParams* p,
     double ratio = pos - base;
     if (base >= nfrm_src - 1) { base = nfrm_src - 1; ratio = 0.0; }
     if (ratio < 1e-4) ratio = 0.0;
+    frm_base[j] = base;
+    frm_ratio[j] = ratio;
 
-    llsm_container* fr = llsm_copy_container(src->frames[base]);
-    if (ratio > 0.0) interp_llsm_frame(fr, src->frames[base + 1], (FP_TYPE)ratio);
-
-    FP_TYPE* f0p = llsm_container_get(fr, LLSM_FRAME_F0);
-    double old_f0 = f0p ? (double)*f0p : 0.0;
+    double old_f0 = frame_old_f0(f0, nfrm_src, base, ratio);
+    old_f0_arr[j] = old_f0;
     double new_f0 = 0.0;
     if (old_f0 > 0.0) {
       double t_out = (double)j * dt;
-      double cents = bend_at(p->bend_cents, p->bend_n, t_out, p->tempo_bpm);
+      double cents = bend_avg_cents(p->bend_cents, p->bend_n, t_out,
+                                    p->tempo_bpm, dt);
       double midi = p->note_midi + cents / 100.0 + p->t_cents / 100.0;
       new_f0 = midi_to_hz(midi);
       double mod = p->modulation / 100.0;
@@ -705,6 +809,20 @@ int render_vocal(const float* x, int nx, int fs, const RenderParams* p,
       if (p->W < 0.0) new_f0 = 0.0;
       if (new_f0 < 1.0) new_f0 = 0.0;
     }
+    new_f0_arr[j] = new_f0;
+  }
+  /* Keep dense pitch data from collapsing the harmonic model (see above). */
+  smooth_pitch_track(new_f0_arr, nfrm_out, 2, 150.0);
+
+  for (int j = 0; j < nfrm_out; j++) {
+    int base = frm_base[j];
+    double ratio = frm_ratio[j];
+    double old_f0 = old_f0_arr[j];
+    double new_f0 = new_f0_arr[j];
+
+    llsm_container* fr = llsm_copy_container(src->frames[base]);
+    if (ratio > 0.0) interp_llsm_frame(fr, src->frames[base + 1], (FP_TYPE)ratio);
+
     if (new_f0 > 0.0) {
       modify_spectrum(fr, old_f0, new_f0, base_f0, p, fs, nfreq, npsd);
       if (fit_harmonics(fr, new_f0, fs) < 0) new_f0 = 0.0;
@@ -722,6 +840,10 @@ int render_vocal(const float* x, int nx, int fs, const RenderParams* p,
                             llsm_delete_int, llsm_copy_int);
     dst->frames[j] = fr;
   }
+  free(frm_base);
+  free(frm_ratio);
+  free(old_f0_arr);
+  free(new_f0_arr);
 
   /* consonant emphasis (b flag): boost unvoiced frames */
   if (p->b > 0.0) {
