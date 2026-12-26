@@ -357,11 +357,28 @@ static void modify_spectrum(llsm_container* frame, double old_f0, double new_f0,
   int nspec = vt ? llsm_fparray_length(vt) : 0;
 
   if (vt && nspec > 0) {
-    if (p->has_g && fabs(p->g) > 1e-6) {
-      double factor = pow(10.0, -p->g / 200.0); /* +g -> deeper (formants down) */
+    /* Frequency-axis warp of the vocal-tract envelope.
+       When transposing upwards, harmonics become sparse and land in the
+       valleys above the source formants, so the note collapses towards a
+       thin, sine-like tone.  Nudge the formants up partially with the
+       transposition (partial formant tracking): the envelope is stretched
+       by (new_f0/base_f0)^alpha, which keeps the 2nd/3rd harmonics inside
+       the first formant peak and restores body on high notes.  The user g
+       flag is applied on top of this as a plain frequency scale. */
+    double scale = 1.0;
+    if (fabs(p->g) > 1e-6)
+      scale *= pow(10.0, -p->g / 200.0); /* +g -> deeper (formants down) */
+    if (base_f0 > 0.0 && new_f0 > base_f0 * 1.06) {
+      double r = new_f0 / base_f0;
+      /* 0.40 = gentle partial tracking: keeps vowel identity (all formants
+         scale together) while pulling high harmonics back into the first
+         formant region instead of leaving a sine-like high note. */
+      scale *= pow(r, 0.40);
+    }
+    if (fabs(scale - 1.0) > 1e-4) {
       FP_TYPE* tmp = malloc(sizeof(FP_TYPE) * (size_t)nspec);
       for (int j = 0; j < nspec; j++) {
-        double x = j / factor;
+        double x = j / scale;
         if (x >= nspec - 1) tmp[j] = vt[nspec - 1];
         else if (x <= 0) tmp[j] = vt[0];
         else {
