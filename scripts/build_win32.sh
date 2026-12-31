@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cross-compile Aotherssample as a self-contained 32-bit Windows UTAU resampler.
+# Cross-compile Aothersamplerr as a self-contained 32-bit Windows UTAU resampler.
 # Requirements: mingw-w64 (i686-w64-mingw32-gcc/ar/strip) and the third-party
 # sources fetched by scripts/bootstrap_deps.sh (run automatically if missing).
 # Usage: scripts/build_win32.sh
@@ -65,7 +65,7 @@ for f in container.c frame.c dsputils.c llsmutils.c layer0.c layer1.c coder.c ll
 done
 $AR rcs "$DEPS/lib/libllsm2.a" "$BUILD/obj"/llsm_*.o
 
-echo "[win32] Aotherssample"
+echo "[win32] Aothersamplerr"
 for f in main.c wavio.c utau.c llsm_render.c; do
   $CC $CFLAGS $INCLUDES -I"$ROOT/src" -c "$ROOT/src/$f" -o "$BUILD/obj/app_$f.o"
 done

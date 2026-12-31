@@ -136,6 +136,25 @@ void utau_parse_flags(const char* s, utau_flags_t* f) {
   const char* p = s;
   while (*p) {
     char c = *p;
+    /* long form genc<N>: same as g<N> (some engines/flag editors emit it).
+       Must be matched before the single-letter switch, otherwise "genc"
+       would be parsed as g(0) + e + unknown n/c and silently do nothing. */
+    if ((c == 'g' || c == 'G') &&
+        (p[1] == 'e' || p[1] == 'E') &&
+        (p[2] == 'n' || p[2] == 'N') &&
+        (p[3] == 'c' || p[3] == 'C')) {
+      p += 4;
+      double vg = 0.0;
+      const char* qg = p;
+      int hasg = take_number(&qg, &vg);
+      f->has_g = 1;
+      f->g = hasg ? vg : 0.0;
+      if (f->g > 100.0) f->g = 100.0;
+      if (f->g < -100.0) f->g = -100.0;
+      p = qg;
+      while (*p && !isalpha((unsigned char)*p)) p++;
+      continue;
+    }
     /* multi-letter flags used by some WORLD resamplers: skip them whole so
        their trailing letters are not mistaken for our single-letter flags. */
     if ((c == 'f' || c == 'v' || c == 'V') && p[1]) {

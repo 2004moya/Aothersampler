@@ -1,6 +1,6 @@
-# Aotherssample
+# Aothersamplerr
 
-**Aotherssample** 是一个基于 [libllsm2](https://github.com/Dreamtonics/libllsm2) 的 UTAU 兼容重采样器（resampler）。
+**Aothersamplerr** 是一个基于 [libllsm2](https://github.com/Dreamtonics/libllsm2) 的 UTAU 兼容重采样器（resampler）。
 它不依赖 WORLD、不依赖神经网络声码器，直接用 LLSM2 的 Layer 0 / Layer 1 参数化完成
 “分析 → 改音高/频谱 → 重新合成”，重点优化中音区与高音区的音色稳定性和干净程度。
 
@@ -13,16 +13,28 @@
 
 - **纯 LLSM2 后端**：pyin F0 → `llsm_analyze`（Layer 0）→ `llsm_chunk_tolayer1`（NFFT 2048）→
   RPS 相位同步 → 帧时间映射 → 逐帧修改 F0 / `VTMAGN` / `VSPHSE` → 相位传播 → `llsm_synthesize`。
-- **中高音优化**：
-  - 变调时保持 `VTMAGN` 频域谱包络的形状（共振峰相对关系）不变；
-  - 升调超过约 1 个半音后启用**部分共振峰跟踪**：把包络频率轴按 `(new_f0/base_f0)^0.40` 整体拉伸。高音谐波变稀后会落到源共振峰之间的谷里、听起来发虚发单，适度上移共振峰让 2、3 次谐波重新落回第一共振峰，同时所有共振峰等比例移动，元音类别不变；`g` 平移量在此基础上叠加；
+- **变调与共振峰（与 Moresampler / WORLD 对齐，共振峰固定）**：
+  - **默认 α = 0（共振峰固定）**：`VTMAGN` 不随音高移动，音高怎么变声道大小/元音身份都不变，和 Moresampler 一致。
+    单音高实测对比 moresampler：G3–C5 逐次谐波包络相关 0.994–0.998、标准差 0.8–1.7 dB；E5–C6 在 12 kHz 以内 0.8–1.3 dB。
+    （之前默认 α = 1 的全跟踪等于经典波形重采样 dop：升 5 个半音所有共振峰升高 1.335×，大跨度时像变声器/花栗鼠，
+    已改为可选：`AOTHERSSAMPLE_FT=1` 可切回经典行为，0..2 任意取值用于标定。）
+  - **`g` 是叠加在 α 之上的手动共振峰偏移**（经典 UTAU 语义：`+g` 下移更沉、`-g` 上移更亮，`factor = 10^(-g/200)`）。
+    总缩放 `= (new_f0/old_f0)^α × 10^(-g/200)`；默认 α=0 时共振峰只由 `g` 控制。
+  - **唇辐射（lip filter）补偿**：LLSM layer-1 合成时按目标 f0 乘回 `|lip(k·f_new)|`，分析时按源 f0 除掉 `|lip(k·f_old)|`；
+    低中频 `|lip| ∝ f` 而 6 kHz 以上趋于平坦，不补偿时升调会让 6 kHz 以上相对低中频少 `r` 倍（高音发闷、像被 `g` 往下拉）。
+    现在在包络上预乘 `|lip(f/r)| / |lip(f)|`，谐波幅度和高音音色与 moresampler 对齐。
+  - **LF 声门源倾斜修正（仅升调）**：LLSM layer-0 合成会按“第 k 次谐波”重新乘 LF 源倾斜 `S(k)=LF(k)/(k·LF(1))`，
+    而共振峰固定的变调需要按绝对频率保留录音的谱包络，所以升调时在 `VTMAGN` 上补偿
+    `S(f/old_f0) − S(f/new_f0)`（按帧 `Rd` 查表）。不补偿时高音第 2–12 次谐波会比 moresampler 亮 6–10 dB（发尖发薄）；
+    降调方向实测 moresampler 本身也保持逐次谐波倾斜，故降调不修正。
+  - **噪声 PSD 同步搬移**：气噪 PSD 的频率轴按同一 `formant_scale` 重采样（按 `nfreq` 二分插值），
+    变调/共振峰偏移时气声共振峰跟着谐波走，不会停留在源位置。
   - 目标音高高于源音高时，按新基频把超过 Nyquist 的谐波从 `VSPHSE` 中裁掉，避免高音混叠；
   - 目标音高低于源音高时，用 LF 声门模型相位补足新增谐波的 `VSPHSE`，避免降调后高频发闷；
-  - 每帧按新 f0 重新由 VTMAGN 采样谐波幅度（含 LF 声门源频谱与 lip filter）；
-  - 降调时用 `LF(rd, old_f0) / LF(rd, new_f0)` 对 `VTMAGN` 做频响补偿，抵消低音时 LF 声门源变窄造成的额外滚降，避免低音发闷发“垃圾”；升调不启用，保持高音原有表现。
+  - 每帧按新 f0 重新由 VTMAGN 采样谐波幅度（含 LF 声门源频谱与 lip filter）。
 - **密集音高下的音色稳定**：pitch 点过密（例如每 4 ms 就在两个音之间来回跳的“栅栏”曲线）时，
   LLSM2 的 5 ms 帧网格无法逐帧跟随，谐波栈会每帧换一套、相位与谱包络一起翻，最终塌成宽带噪声。
-  Aotherssample 在取目标 F0 时先对连续 pitch 曲线做抗混叠（子网格间距取 `min(帧间隔, pitch 点间隔)/4`，
+  Aothersamplerr 在取目标 F0 时先对连续 pitch 曲线做抗混叠（子网格间距取 `min(帧间隔, pitch 点间隔)/4`，
   按当前 tempo 自适应：108 BPM 下 4× 帧长的 1.25 ms，200 BPM 下 pitch 点缩到 3.125 ms 时同步缩到 0.78 ms，
   避免子网格与 pitch 点间隔成简单比产生混叠；再叠 σ=3.5 ms 高斯加权，250 Hz 抖动衰减约 130 dB），
   然后`modify_spectrum`、
@@ -44,7 +56,7 @@
 # 1. 拉取并编译 libllsm2 + ciglet + libgvps + libpyin 到 ./external 与 ./deps
 ./scripts/bootstrap_deps.sh
 
-# 2. 编译 Aotherssample，生成 ./resampler
+# 2. 编译 Aothersamplerr，生成 ./resampler
 make
 ```
 
@@ -110,7 +122,7 @@ resampler <in.wav> <out.wav> <pitch> <velocity> [flags] [offset] [length]
 
 | Flag | 范围 / 默认 | 状态 | 行为 |
 | --- | --- | --- | --- |
-| `g<N>` | -100..100，默认 0 | 已实现 | 共振峰平移。`+g` 使共振峰下移（更沉），`-g` 上移；`factor = 10^(-g/200)`，在 `VTMAGN` 频率轴上重采样。 |
+| `g<N>`（别名 `genc<N>`） | -100..100，默认 0 | 已实现 | 共振峰平移，叠加在自动全跟踪之上：`+g` 下移（更沉）、`-g` 上移（更亮），`factor = 10^(-g/200)`，总缩放 `= (new_f0/old_f0)^α × 10^(-g/200)`。`g=0` 已与 dop 等经典引擎一致；旧工程中用于补偿旧 0.40 跟踪的 `g` 应移除。大小写不敏感，`genc-25` 与 `g-25` 等价。 |
 | `t<N>` | 音分（cents） | 已实现 | 在音符音高上叠加固定音分偏移。 |
 | `b<N>` | 0..100，默认 0 | 已实现 | 辅音增强。以 ±5 帧窗口估计清音比例，对清音/辅音帧增益 `1 + (b/20) × 清音比例`。 |
 | `B<N>` | 0..100，默认 50 | 已实现 | UTAU 气声增益。噪声分量相对 50 做 ±6 dB 调整（0 → -6 dB，100 → +6 dB）。|
@@ -121,11 +133,13 @@ resampler <in.wav> <out.wav> <pitch> <velocity> [flags] [offset] [length]
 | `W<N>` | 数值 | 已实现 | `N ≥ 50`：把所有浊音帧 F0 强制为 N Hz；`N < 0`：强制清音。0..49 保留原逻辑（忽略）。 |
 | `p<N>` | dB，缺省数字时为 6.0 | 已实现 | 峰值归一到 `-N` dBFS。在响度匹配之后、`volume` 之前执行。 |
 | `d<N>` | 0..20，默认 5 | 部分实现 | 源 F0 平滑半径（帧）。只作用于 `modulation` 保留的源音高起伏；分析仍使用原始 pyin F0，避免模糊谐波提取。 |
-| `e` | 开关 | 兼容 no-op | 直拉模式。Aotherssample 本身不做循环，拉伸区始终按帧插值直拉，等价于 `e` 常开。 |
+| `e` | 开关 | 兼容 no-op | 直拉模式。Aothersamplerr 本身不做循环，拉伸区始终按帧插值直拉，等价于 `e` 常开。 |
 | `A<N>` | 0..100，默认 0 | 保留 | 已解析但不生效（tn_fnds 的音高过渡自动音量）。 |
 
 ### 其他环境变量
 
+- `AOTHERSSAMPLE_FT=0..2`：共振峰跟踪指数 α（默认 0.0 = 共振峰固定，与 Moresampler 一致；1 = 经典 dop 式全跟踪）。
+  仅用于对比/标定，正常使用留空即可。
 - `AOTHERSSAMPLE_VERBOSE=1`：向 stderr 打印解析后的参数、flags 与输出长度。
 - `LLSM_PBP=1`：浊音帧改用 LLSM2 的 PbP（Pulse-by-Pulse，LF 声门脉冲重叠相加）合成路径，
   默认使用 Layer 1 谐波叠加合成。
@@ -148,7 +162,7 @@ WAV 输入（必要时重采样到 44.1 kHz）
   ├─ pitch 轨迹抗混叠与平滑：连续 pitch 曲线按 tempo 自适应子网格（min(帧, pitch 点)/4）高斯平均（σ=3.5 ms）→
   │  log2 音分域两遍 3 点均值（零相位）→ 150 音分/帧斜率限制；仅作用于浊音段
   ├─ 用同一条平滑 F0 做 modify_spectrum / fit_harmonics，避免音色逐帧翻转
-  ├─ modify_spectrum：g / O；Ao（VTMAGN 与噪声 psd 同曲线倾斜）；Ab 低频噪声整形
+  ├─ modify_spectrum：全共振峰跟踪（r^α）+ g 偏移；唇辐射补偿；O；Ao（VTMAGN 与噪声 psd 同曲线倾斜）；Ab 低频噪声整形；噪声 psd 按同一 formant_scale 搬移
   ├─ apply_tension：At（调整 Rd、LF 相位，并把 LF 幅度比同步到噪声 psd）
   ├─ fit_harmonics：按新 f0 裁掉 > Nyquist 的谐波，或用 LF 相位补足低音谐波
   │
@@ -162,7 +176,7 @@ WAV 输入（必要时重采样到 44.1 kHz）
 ## 目录结构
 
 ```text
-Aotherssample/
+Aothersamplerr/
 ├── Makefile
 ├── scripts/bootstrap_deps.sh   # 拉取并编译第三方依赖
 ├── src/
@@ -177,8 +191,7 @@ Aotherssample/
 ## 已知限制
 
 - 输出固定为 44.1 kHz、单声道、16-bit PCM；输入支持其他采样率/多声道，但会先转换。
-- 高音区谐波数量天然减少；Aotherssample 通过部分共振峰跟踪（`(new_f0/base_f0)^0.40`）
-  缓解高音发虚、谐波过稀的问题，但不会凭空补出源采样里不存在的谐波。
+- 高音区谐波数量天然减少；Aothersamplerr 通过全共振峰跟踪（`new_f0/old_f0`，与经典重采样一致）加唇辐射补偿保留高音音色和亮度，但不会凭空补出源采样里不存在的谐波。
 - 帧间隔固定约 5 ms，极短的辅音瞬态分辨率受此限制。
 - `e` 为兼容 no-op；`A` 仅解析不生效；`W` 只支持固定频率覆盖/强制清音，不含 tn_fnds 的 fry 随机化。
 - `Ab>0` 会同时压低谐波与抬高噪声；若声库采样本身几乎无气声，正值的耳语化效果会较有限。
@@ -186,5 +199,5 @@ Aotherssample/
 
 ## 许可证
 
-Aotherssample 以 **GPL-3.0-or-later** 发布，完整条款见 [LICENSE](LICENSE)。
+Aothersamplerr 以 **GPL-3.0-or-later** 发布，完整条款见 [LICENSE](LICENSE)。
 第三方组件及其许可证见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

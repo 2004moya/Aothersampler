@@ -444,50 +444,174 @@ static void apply_tension(llsm_container* frame, double f0, double At, int fs,
   *rd = (FP_TYPE)new_rd;
 }
 
+/* Formant-tracking exponent: formants follow the pitch ratio r = new/old as
+   r^alpha. 0.0 (the default) keeps the formants where they were recorded,
+   which is what Moresampler / WORLD-style engines do: the vowel keeps its
+   identity and only the pitch moves. 1.0 = full tracking, i.e. classic
+   waveform-resampling UTAU engines (dop / resampler.exe): +5 semitones
+   raises every formant by 1.335x, which sounds like a chipmunk on large
+   shifts - it is an option, not the default. AOTHERSSAMPLE_FT=0..2 overrides
+   it for tuning. */
+static double formant_track_alpha(void) {
+  static int init = 0;
+  static double a = 0.0;
+  if (!init) {
+    const char* e = getenv("AOTHERSSAMPLE_FT");
+    if (e) {
+      double v = atof(e);
+      if (v >= 0.0 && v <= 2.0) a = v;
+    }
+    init = 1;
+  }
+  return a;
+}
+
+/* Lip-radiation corner frequency of llsm_lipfilter (Rr/Lr/(2*pi)):
+ * Rr = 128/(9*pi^2), Lr = 8*lip_radius/(100*3*pi*340), lip_radius = 1.5.
+ * |lip(f)| = (f/fc) / sqrt(1 + (f/fc)^2). */
+#define LIP_CORNER_HZ 6123.0
+static double lip_ratio_db(double f, double ratio) {
+  if (ratio <= 0.0 || fabs(ratio - 1.0) < 1e-6) return 0.0;
+  double x = f / LIP_CORNER_HZ;
+  double xr = x / ratio;
+  if (x < 1e-9) return -20.0 * log10(ratio);
+  return -20.0 * log10(ratio) -
+         10.0 * log10((1.0 + xr * xr) / (1.0 + x * x));
+}
+
+/* LF source tilt indexed by harmonic number k (k = f / f0):
+ *   S(k) = 20 log10( |LF(k)| / (k * |LF(1)|) )   [dB relative to H1]
+ * llsm_frame_tolayer0() rebuilds the glottal source at the target f0 and
+ * multiplies harmonic k by this tilt, i.e. the LF roll-off is applied per
+ * harmonic index instead of per absolute frequency.  For a formant-preserving
+ * transposition (alpha = 0) the harmonics must keep sampling the recording's
+ * envelope at absolute frequency, so the source tilt has to be swapped from
+ * the source f0 to the target f0:
+ *   delta(f) = S(f / (formant_scale * old_f0)) - S(f / new_f0)
+ * alpha = 1 gives formant_scale = new/old, so delta = 0 (classic resampling
+ * keeps the harmonic index and needs no correction).  Without it, high notes
+ * come out too bright/thin (harmonics 2..12 up to ~8 dB above the recorded
+ * envelope) and low notes slightly dark, compared with Moresampler. */
+static void lf_source_tilt_correct(FP_TYPE* vt, int nspec, double fnyq,
+                                   FP_TYPE rd, double old_f0, double new_f0,
+                                   double formant_scale) {
+  if (nspec <= 1 || rd <= 0.0f) return;
+  if (old_f0 <= 0.0 || new_f0 <= 0.0) return;
+  const int nk = 48;
+  const double k_lo = 0.08, k_hi = 48.0;
+  FP_TYPE fr[nk];
+  double ks[nk], sd[nk], lk[nk];
+  for (int i = 0; i < nk; i++) {
+    ks[i] = k_lo * pow(k_hi / k_lo, (double)i / (double)(nk - 1));
+    lk[i] = log(ks[i]);
+    fr[i] = (FP_TYPE)(ks[i] * 200.0);
+  }
+  lfmodel g = lfmodel_from_rd(rd, (FP_TYPE)(1.0 / 200.0), 1.0f);
+  FP_TYPE* amp = lfmodel_spectrum(g, fr, nk, NULL);
+  FP_TYPE f1 = 200.0f;
+  FP_TYPE* a1p = lfmodel_spectrum(g, &f1, 1, NULL);
+  if (!amp || !a1p) { free(amp); free(a1p); return; }
+  double a1 = (double)a1p[0] > 1e-12 ? (double)a1p[0] : 1e-12;
+  free(a1p);
+  for (int i = 0; i < nk; i++)
+    sd[i] = (double)amp[i] > 1e-12
+                ? 20.0 * log10((double)amp[i] / (ks[i] * a1))
+                : -120.0;
+  free(amp);
+
+  double f_old_eff = old_f0 * formant_scale;
+  if (f_old_eff <= 0.0) return;
+  for (int j = 0; j < nspec; j++) {
+    double f = fnyq * (double)j / (double)(nspec - 1);
+    if (f < 1.0) continue;
+    double ko = f / f_old_eff, kn = f / new_f0;
+    double so = sd[nk - 1], sn = sd[nk - 1];
+    double lo = log(ko);
+    if (lo <= lk[0]) so = sd[0];
+    else if (lo < lk[nk - 1]) {
+      int a = 0, b = nk - 1;
+      while (b - a > 1) { int m = (a + b) >> 1; if (lk[m] <= lo) a = m; else b = m; }
+      double t = (lo - lk[a]) / (lk[b] - lk[a]);
+      so = sd[a] + (sd[b] - sd[a]) * t;
+    }
+    double ln = log(kn);
+    if (ln <= lk[0]) sn = sd[0];
+    else if (ln < lk[nk - 1]) {
+      int a = 0, b = nk - 1;
+      while (b - a > 1) { int m = (a + b) >> 1; if (lk[m] <= ln) a = m; else b = m; }
+      double t = (ln - lk[a]) / (lk[b] - lk[a]);
+      sn = sd[a] + (sd[b] - sd[a]) * t;
+    }
+    double delta = so - sn;
+    if (delta < -72.0) delta = -72.0;
+    if (delta > 72.0) delta = 72.0;
+    vt[j] += (FP_TYPE)delta;
+  }
+}
+
 /* Apply spectral modifications to a voiced frame in place.
- *   old_f0: f0 before overriding; new_f0: target f0. */
+ *   old_f0: f0 of the (time-interpolated) source frame before transposition.
+ *   new_f0: target f0. */
 static void modify_spectrum(llsm_container* frame, double old_f0, double new_f0,
                             double base_f0, const RenderParams* p, int fs,
                             const FP_TYPE* nfreq, int npsd) {
   FP_TYPE* vt = llsm_container_get(frame, LLSM_FRAME_VTMAGN);
   int nspec = vt ? llsm_fparray_length(vt) : 0;
 
-  if (vt && nspec > 0) {
-    /* Frequency-axis warp of the vocal-tract envelope.
-       When transposing upwards, harmonics become sparse and land in the
-       valleys above the source formants, so the note collapses towards a
-       thin, sine-like tone.  Nudge the formants up partially with the
-       transposition (partial formant tracking): the envelope is stretched
-       by (new_f0/base_f0)^alpha, which keeps the 2nd/3rd harmonics inside
-       the first formant peak and restores body on high notes.  The user g
-       flag is applied on top of this as a plain frequency scale. */
-    double scale = 1.0;
-    if (fabs(p->g) > 1e-6)
-      scale *= pow(10.0, -p->g / 200.0); /* +g -> deeper (formants down) */
-    if (base_f0 > 0.0 && new_f0 > base_f0 * 1.06) {
-      double r = new_f0 / base_f0;
-      /* 0.40 = gentle partial tracking: keeps vowel identity (all formants
-         scale together) while pulling high harmonics back into the first
-         formant region instead of leaving a sine-like high note. */
-      scale *= pow(r, 0.40);
-    }
-    if (fabs(scale - 1.0) > 1e-4) {
-      FP_TYPE* tmp = malloc(sizeof(FP_TYPE) * (size_t)nspec);
-      for (int j = 0; j < nspec; j++) {
-        double x = j / scale;
-        if (x >= nspec - 1) tmp[j] = vt[nspec - 1];
-        else if (x <= 0) tmp[j] = vt[0];
-        else {
-          int i0 = (int)floor(x);
-          double fr = x - i0;
-          tmp[j] = (FP_TYPE)(vt[i0] * (1.0 - fr) + vt[i0 + 1] * fr);
-        }
-      }
-      memcpy(vt, tmp, sizeof(FP_TYPE) * (size_t)nspec);
-      free(tmp);
-    }
+  /* Frequency-axis warp of the vocal-tract envelope.  LLSM2 keeps VTMAGN on
+     an absolute Hz grid, whereas classic UTAU engines resample the waveform
+     so every formant scales 1:1 with the pitch ratio.  Resample the envelope
+     at f / (ratio^alpha * g_factor) to reproduce that; the g flag is a plain
+     manual formant offset on top (+g = formants down, -g = up, factor
+     10^(-g/200)), applied per frame from the actual source/target f0 so pitch
+     curves and vibrato carry the formants along as an engine would.  g=0 and
+     alpha=0 (default) keeps formants at the recorded pitch like Moresampler;
+     alpha=1 equals the classic dop waveform-resampling behaviour. */
+  double ratio = 1.0;
+  if (old_f0 > 0.0 && new_f0 > 0.0)
+    ratio = new_f0 / old_f0;
+  else if (base_f0 > 0.0 && new_f0 > 0.0)
+    ratio = new_f0 / base_f0;
+  double g_factor = (fabs(p->g) > 1e-6) ? pow(10.0, -p->g / 200.0) : 1.0;
+  double formant_scale = pow(ratio, formant_track_alpha()) * g_factor;
 
+  if (vt && nspec > 0) {
     double fnyq = fs / 2.0;
+
+    if (fabs(formant_scale - 1.0) > 1e-4 || fabs(ratio - 1.0) > 1e-4) {
+      FP_TYPE* tmp = malloc(sizeof(FP_TYPE) * (size_t)nspec);
+      if (tmp) {
+        for (int j = 0; j < nspec; j++) {
+          double x = (double)j / formant_scale;
+          double v;
+          if (x >= nspec - 1) v = vt[nspec - 1];
+          else if (x <= 0.0) v = vt[0];
+          else {
+            int i0 = (int)floor(x);
+            double fr = x - i0;
+            v = (double)vt[i0] * (1.0 - fr) + (double)vt[i0 + 1] * fr;
+          }
+          /* LLSM layer-1 synthesis multiplies the envelope by the lip
+             radiation |lip(k*f_new)|, while analysis divided it out at
+             |lip(k*f_old)|.  Without this ratio a transposed note is tilted
+             by |lip(f_new)|/|lip(f_old)|: harmonics below ~6 kHz gain the
+             full pitch ratio while those above it stay flat, which made high
+             notes dull and low notes boomy relative to a classic resampler.
+             Pre-multiplying by |lip(f/ratio)|/|lip(f)| cancels it exactly. */
+          v += lip_ratio_db(fnyq * (double)j / (double)(nspec - 1), ratio);
+          tmp[j] = (FP_TYPE)v;
+        }
+        memcpy(vt, tmp, sizeof(FP_TYPE) * (size_t)nspec);
+        free(tmp);
+      }
+    }
+    if (old_f0 > 0.0 && new_f0 > 0.0 && ratio > 1.0 + 1e-4 &&
+        fabs(formant_scale - ratio) > 1e-4) {
+      FP_TYPE* rd = llsm_container_get(frame, LLSM_FRAME_RD);
+      if (rd)
+        lf_source_tilt_correct(vt, nspec, fnyq, *rd, old_f0, new_f0,
+                               formant_scale);
+    }
     if (fabs(p->O) > 1e-6) {
       for (int j = 0; j < nspec; j++) {
         double freq = fnyq * j / (double)(nspec - 1);
@@ -501,43 +625,44 @@ static void modify_spectrum(llsm_container* frame, double old_f0, double new_f0,
       }
     }
 
-    /* Pitch-down formant compensation. LLSM layer-1 resynthesis rebuilds the
-       glottal source at the target f0 and normalises it per harmonic index;
-       when the target f0 is lower, that source response becomes narrower and
-       stacks an extra ~6 dB/oct rolloff on top of the vowel's spectral
-       envelope (low notes get dull/muddy). Pre-multiply VTMAGN by the ratio
-       LF(rd, old_f0) / LF(rd, new_f0) so the formant/envelope balance matches
-       the source. Skipped for upward shifts to keep high notes unchanged. */
-    FP_TYPE* rd = llsm_container_get(frame, LLSM_FRAME_RD);
-    if (rd && old_f0 > 0.0 && new_f0 > 0.0 && base_f0 > 0.0 &&
-        new_f0 < base_f0 * 0.85) {
-      lfmodel g_old = lfmodel_from_rd(*rd, (FP_TYPE)(1.0 / old_f0), 1.0);
-      lfmodel g_new = lfmodel_from_rd(*rd, (FP_TYPE)(1.0 / new_f0), 1.0);
-      FP_TYPE* freq = malloc(sizeof(FP_TYPE) * (size_t)nspec);
-      if (freq) {
-        for (int j = 0; j < nspec; j++) freq[j] = (FP_TYPE)(fnyq * j / (double)(nspec - 1));
-        FP_TYPE* a_old = lfmodel_spectrum(g_old, freq, nspec, NULL);
-        FP_TYPE* a_new = lfmodel_spectrum(g_new, freq, nspec, NULL);
-        if (a_old && a_new) {
-          for (int j = 0; j < nspec; j++) {
-            if (a_old[j] > 1e-20f && a_new[j] > 1e-20f) {
-              double corr = 20.0 * log10((double)a_old[j] / (double)a_new[j]);
-              vt[j] += (FP_TYPE)clampd(corr, -12.0, 24.0);
-            }
-          }
-        }
-        free(a_old);
-        free(a_new);
-        free(freq);
-      }
-    }
+    /* LF source tilt: llsm_frame_tolayer0 applies the LF roll-off per
+       harmonic index at the new f0.  lf_source_tilt_correct() swaps that
+       tilt back to the recorded absolute-frequency envelope whenever the
+       formant mapping differs from 1:1 (alpha != 1).  The old code only
+       corrected down-shifts and used absolute-frequency LF values that
+       ignored the per-harmonic normalisation, which made notes duller the
+       lower they went; the version above is exact for both directions. */
   }
 
-  /* Noise channel: tilt/reshape the noise PSD together with the harmonics so
-   * Ao/At/Mb-style edits do not leave the breath noise untouched. */
+  /* Noise channel: shape edits (Ao/Ab) and the same frequency-axis warp as
+     the harmonics, so breath noise keeps its formants and does not stay at
+     the source positions on transposed notes. */
   llsm_nmframe* nm = llsm_container_get(frame, LLSM_FRAME_NM);
   if (nm && nm->psd && nfreq && npsd > 0) {
     int m = nm->npsd < npsd ? nm->npsd : npsd;
+    if (m > 1 && fabs(formant_scale - 1.0) > 1e-4) {
+      FP_TYPE* tmp = malloc(sizeof(FP_TYPE) * (size_t)m);
+      if (tmp) {
+        for (int j = 0; j < m; j++) {
+          double f = (double)nfreq[j] / formant_scale;
+          if (f <= (double)nfreq[0]) tmp[j] = nm->psd[0];
+          else if (f >= (double)nfreq[m - 1]) tmp[j] = nm->psd[m - 1];
+          else {
+            int lo = 0, hi = m - 1;
+            while (hi - lo > 1) {
+              int mid = (lo + hi) / 2;
+              if ((double)nfreq[mid] <= f) lo = mid;
+              else hi = mid;
+            }
+            double span = (double)nfreq[hi] - (double)nfreq[lo];
+            double fr = span > 1e-9 ? (f - (double)nfreq[lo]) / span : 0.0;
+            tmp[j] = (FP_TYPE)(nm->psd[lo] * (1.0 - fr) + nm->psd[hi] * fr);
+          }
+        }
+        memcpy(nm->psd, tmp, sizeof(FP_TYPE) * (size_t)m);
+        free(tmp);
+      }
+    }
     if (fabs(p->Ao) > 1e-6 && new_f0 > 0.0) {
       for (int j = 0; j < m; j++)
         nm->psd[j] += (FP_TYPE)openness_db((double)nfreq[j], new_f0, p->Ao, fs);
@@ -561,11 +686,8 @@ static void modify_spectrum(llsm_container* frame, double old_f0, double new_f0,
   if (fabs(p->At) > 1e-6)
     apply_tension(frame, new_f0, p->At, fs, nfreq, npsd);
 
-  /* No per-frame gain compensation here: hooking gain to the pitch ratio
-     over-corrects because the edited VTMAGN already samples the same formant
-     envelope at new harmonic positions. Overall level is matched once per note
-     from voiced RMS in render_vocal(). */
-  (void)old_f0;
+  /* No per-frame gain compensation here: overall level is matched once per
+     note from voiced RMS in render_vocal(). */
 }
 
 /* Keep the harmonic count consistent with the new f0.
