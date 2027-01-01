@@ -140,6 +140,7 @@ static int run_app(int argc, char** argv) {
   p.W = uf.W;
   p.has_p = uf.has_p;
   p.p_db = uf.p;
+  p.P = uf.P;
   {
     const char* e = getenv("LLSM_PBP");
     p.use_pbp = (e && atoi(e) != 0) ? 1 : 0;

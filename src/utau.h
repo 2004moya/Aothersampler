@@ -17,6 +17,9 @@ typedef struct {
   double W;              /* growl / f0 override */
   int e;                 /* straight stretch; always on in Aotherssample (compat no-op) */
   int has_p; double p;   /* peak normalize to -p dBFS */
+  double P;              /* moresampler-style compressor/normalise degree, 0..100,
+                            default 86: P100 = peak to half full scale, P0 = off,
+                            in-between interpolates.  -1 = explicitly disabled. */
   double d;              /* source f0 smoothing radius for modulation */
 } utau_flags_t;
 

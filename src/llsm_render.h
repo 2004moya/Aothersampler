@@ -29,6 +29,9 @@ typedef struct {
   double W;
   int has_p;
   double p_db;
+  double P;      /* moresampler-style normalise degree, 0..100 (default 86):
+                    P100 = full (peak to half full scale), P0 = off,
+                    in-between interpolates.  Runs before the volume arg. */
   int use_pbp;
 } RenderParams;
 

@@ -20,6 +20,7 @@
 #include <llsm.h>
 
 #include <math.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1105,6 +1106,50 @@ int render_vocal(const float* x, int nx, int fs, const RenderParams* p,
     out[n_target - 1 - k] = (float)(out[n_target - 1 - k] *
                                     (0.5 - 0.5 * cos(M_PI * k / (double)fade_out)));
 
+  /* 6a. per-note loudness normalise -- ON by default: the whole note is
+   *     uniformly scaled so its overall RMS hits a fixed target, evening out
+   *     note-to-note level differences from unevenly recorded banks while
+   *     keeping the dynamics inside each note.  Runs BEFORE the host volume
+   *     argument so per-note vol automation still works as a relative trim.
+   *     AOTHERSSAMPLE_LN=<dB> changes the target (default -18);
+   *     AOTHERSSAMPLE_LN=off disables it (keep source dynamics verbatim). */
+  {
+    double ln_target = -18.0;
+    int ln_on = 1;
+    const char* ln = getenv("AOTHERSSAMPLE_LN");
+    if (ln && *ln) {
+      if (strcmp(ln, "off") == 0) ln_on = 0;
+      else ln_target = atof(ln);
+    }
+    if (ln_on && n_target > 0) {
+      double acc = 0.0;
+      for (int i = 0; i < n_target; i++) acc += (double)out[i] * (double)out[i];
+      double rms = sqrt(acc / (double)n_target);
+      if (rms > 1e-9) {
+        double g = pow(10.0, ln_target / 20.0) / rms;
+        for (int i = 0; i < n_target; i++) out[i] = (float)(out[i] * g);
+      }
+    }
+  }
+  /* 6b. moresampler-style P normalisation (default degree 86, hosts pass
+   *     e.g. "P86").  P100 forces the peak to half full scale (the classic
+   *     "intensity 100 -> -6 dBFS peak" convention); P0 leaves the waveform
+   *     untouched; the degree interpolates between the two gains so that
+   *     loudness stays consistent across notes without hard-clipping. */
+  if (p->P >= 0.0 && n_target > 0) {
+    double k = clampd(p->P, 0.0, 100.0) / 100.0;
+    if (k > 1e-9) {
+      double peak = 0.0;
+      for (int i = 0; i < n_target; i++) {
+        double a = fabs(out[i]);
+        if (a > peak) peak = a;
+      }
+      if (peak > 1e-9) {
+        double g = (1.0 - k) + k * (0.5 / peak);
+        for (int i = 0; i < n_target; i++) out[i] = (float)(out[i] * g);
+      }
+    }
+  }
   /* 6. peak normalise (p flag) then volume */
   if (p->has_p) {
     double peak = 0.0;
@@ -1133,6 +1178,9 @@ int render_vocal(const float* x, int nx, int fs, const RenderParams* p,
       for (int i = 0; i < n_target; i++) out[i] = (float)(out[i] * g);
     }
   }
+
+  /* 6c. legacy AOTHERSSAMPLE_LN block removed -- normalisation now runs
+   *     before the p flag / volume stages (see 6b above). */
 
   /* cleanup */
   llsm_delete_output(o);

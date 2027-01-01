@@ -1,6 +1,6 @@
-# Aothersamplerr
+# Aothersampler
 
-**Aothersamplerr** 是一个基于 [libllsm2](https://github.com/Dreamtonics/libllsm2) 的 UTAU 兼容重采样器（resampler）。
+**Aothersampler** 是一个基于 [libllsm2](https://github.com/Dreamtonics/libllsm2) 的 UTAU 兼容重采样器（resampler）。
 它不依赖 WORLD、不依赖神经网络声码器，直接用 LLSM2 的 Layer 0 / Layer 1 参数化完成
 “分析 → 改音高/频谱 → 重新合成”，重点优化中音区与高音区的音色稳定性和干净程度。
 
@@ -34,7 +34,7 @@
   - 每帧按新 f0 重新由 VTMAGN 采样谐波幅度（含 LF 声门源频谱与 lip filter）。
 - **密集音高下的音色稳定**：pitch 点过密（例如每 4 ms 就在两个音之间来回跳的“栅栏”曲线）时，
   LLSM2 的 5 ms 帧网格无法逐帧跟随，谐波栈会每帧换一套、相位与谱包络一起翻，最终塌成宽带噪声。
-  Aothersamplerr 在取目标 F0 时先对连续 pitch 曲线做抗混叠（子网格间距取 `min(帧间隔, pitch 点间隔)/4`，
+  Aothersampler 在取目标 F0 时先对连续 pitch 曲线做抗混叠（子网格间距取 `min(帧间隔, pitch 点间隔)/4`，
   按当前 tempo 自适应：108 BPM 下 4× 帧长的 1.25 ms，200 BPM 下 pitch 点缩到 3.125 ms 时同步缩到 0.78 ms，
   避免子网格与 pitch 点间隔成简单比产生混叠；再叠 σ=3.5 ms 高斯加权，250 Hz 抖动衰减约 130 dB），
   然后`modify_spectrum`、
@@ -56,7 +56,7 @@
 # 1. 拉取并编译 libllsm2 + ciglet + libgvps + libpyin 到 ./external 与 ./deps
 ./scripts/bootstrap_deps.sh
 
-# 2. 编译 Aothersamplerr，生成 ./resampler
+# 2. 编译 Aothersampler，生成 ./resampler
 make
 ```
 
@@ -133,13 +133,18 @@ resampler <in.wav> <out.wav> <pitch> <velocity> [flags] [offset] [length]
 | `W<N>` | 数值 | 已实现 | `N ≥ 50`：把所有浊音帧 F0 强制为 N Hz；`N < 0`：强制清音。0..49 保留原逻辑（忽略）。 |
 | `p<N>` | dB，缺省数字时为 6.0 | 已实现 | 峰值归一到 `-N` dBFS。在响度匹配之后、`volume` 之前执行。 |
 | `d<N>` | 0..20，默认 5 | 部分实现 | 源 F0 平滑半径（帧）。只作用于 `modulation` 保留的源音高起伏；分析仍使用原始 pyin F0，避免模糊谐波提取。 |
-| `e` | 开关 | 兼容 no-op | 直拉模式。Aothersamplerr 本身不做循环，拉伸区始终按帧插值直拉，等价于 `e` 常开。 |
+| `e` | 开关 | 兼容 no-op | 直拉模式。Aothersampler 本身不做循环，拉伸区始终按帧插值直拉，等价于 `e` 常开。 |
 | `A<N>` | 0..100，默认 0 | 保留 | 已解析但不生效（tn_fnds 的音高过渡自动音量）。 |
 
 ### 其他环境变量
 
 - `AOTHERSSAMPLE_FT=0..2`：共振峰跟踪指数 α（默认 0.0 = 共振峰固定，与 Moresampler 一致；1 = 经典 dop 式全跟踪）。
   仅用于对比/标定，正常使用留空即可。
+- `AOTHERSSAMPLE_LN=<dB>`：逐音符响度归一的目标 RMS 电平，**默认开启，目标 -18 dBFS**——每个音符输出
+  整体缩放到同一响度（音符内部动态保留），抹平声库录制不均导致的音符间音量差；宿主的逐音符 vol
+  自动化在归一之后叠加，不受影响。设 `AOTHERSSAMPLE_LN=off` 可关闭（完全保持源素材电平）。
+- `AOTHERSSAMPLE_G=<dB>`：全局共振峰偏置（相当于给所有音符追加 g flag），正 = 更暗/更成人向，
+  负 = 更亮/更年轻。用于不改工程全局调整音色年龄感。
 - `AOTHERSSAMPLE_VERBOSE=1`：向 stderr 打印解析后的参数、flags 与输出长度。
 - `LLSM_PBP=1`：浊音帧改用 LLSM2 的 PbP（Pulse-by-Pulse，LF 声门脉冲重叠相加）合成路径，
   默认使用 Layer 1 谐波叠加合成。
@@ -176,7 +181,7 @@ WAV 输入（必要时重采样到 44.1 kHz）
 ## 目录结构
 
 ```text
-Aothersamplerr/
+Aothersampler/
 ├── Makefile
 ├── scripts/bootstrap_deps.sh   # 拉取并编译第三方依赖
 ├── src/
@@ -191,7 +196,7 @@ Aothersamplerr/
 ## 已知限制
 
 - 输出固定为 44.1 kHz、单声道、16-bit PCM；输入支持其他采样率/多声道，但会先转换。
-- 高音区谐波数量天然减少；Aothersamplerr 通过全共振峰跟踪（`new_f0/old_f0`，与经典重采样一致）加唇辐射补偿保留高音音色和亮度，但不会凭空补出源采样里不存在的谐波。
+- 高音区谐波数量天然减少；Aothersampler 通过全共振峰跟踪（`new_f0/old_f0`，与经典重采样一致）加唇辐射补偿保留高音音色和亮度，但不会凭空补出源采样里不存在的谐波。
 - 帧间隔固定约 5 ms，极短的辅音瞬态分辨率受此限制。
 - `e` 为兼容 no-op；`A` 仅解析不生效；`W` 只支持固定频率覆盖/强制清音，不含 tn_fnds 的 fry 随机化。
 - `Ab>0` 会同时压低谐波与抬高噪声；若声库采样本身几乎无气声，正值的耳语化效果会较有限。
@@ -199,5 +204,24 @@ Aothersamplerr/
 
 ## 许可证
 
-Aothersamplerr 以 **GPL-3.0-or-later** 发布，完整条款见 [LICENSE](LICENSE)。
+Aothersampler 以 **GPL-3.0-or-later** 发布，完整条款见 [LICENSE](LICENSE)。
 第三方组件及其许可证见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+## Android / ARM64 .so 构建
+
+OpenUtau 手机版（bionic/Android）dlopen 的 .so 必须用 Android NDK 编译——桌面 glibc
+交叉编译版 NEEDED 依赖 `libc.so.6`/`libm.so.6` 且带 GLIBC 版本符号，在 Android 上
+dlopen 必失败（"已导入但无法加载"）。
+
+```bash
+# 需要 Android NDK (r27c 测试通过)，API level 21+ 均可
+PATH=/path/to/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH \
+CC=aarch64-linux-android21-clang AR=llvm-ar STRIP=llvm-strip \
+  bash scripts/build_so_aarch64.sh
+# KEEP_SYMBOLS=1 保留符号表（便于对比，体积 +15KB）
+```
+
+产物对齐 Android NDK 语义：NEEDED 为 `libm.so`/`libdl.so`/`libc.so`（bionic），
+无 GLIBC 版本符号，SONAME 为 `Aothersample.so`，导出
+`aothe_main`/`aothe_render`/`resample`/`utau_resample`（均为 argv 式 CLI 兼容入口）。
+单线程（无 OpenMP，仅 pragma，libgomp 无法以 PIC 静态链入）。

@@ -131,19 +131,21 @@ static int take_number(const char** pp, double* out) {
 void utau_parse_flags(const char* s, utau_flags_t* f) {
   memset(f, 0, sizeof(*f));
   f->B = 50.0;
+  f->P = 86.0;   /* moresampler flag default */
   f->d = 5.0;
   if (!s) return;
   const char* p = s;
   while (*p) {
     char c = *p;
-    /* long form genc<N>: same as g<N> (some engines/flag editors emit it).
-       Must be matched before the single-letter switch, otherwise "genc"
-       would be parsed as g(0) + e + unknown n/c and silently do nothing. */
+    /* long form gen<N> / genc<N>: same as g<N> (some hosts pass the USTX
+       expression abbr "gen" or UTAU's "genc" verbatim into the flags string
+       instead of the plain letter g).  Must be matched before the
+       single-letter switch, otherwise "gen25" would be parsed as g(0) + e +
+       unknown n25 and silently do nothing. */
     if ((c == 'g' || c == 'G') &&
         (p[1] == 'e' || p[1] == 'E') &&
-        (p[2] == 'n' || p[2] == 'N') &&
-        (p[3] == 'c' || p[3] == 'C')) {
-      p += 4;
+        (p[2] == 'n' || p[2] == 'N')) {
+      p += (p[3] == 'c' || p[3] == 'C') ? 4 : 3; /* genc<N> or gen<N> */
       double vg = 0.0;
       const char* qg = p;
       int hasg = take_number(&qg, &vg);
@@ -220,6 +222,13 @@ void utau_parse_flags(const char* s, utau_flags_t* f) {
         f->has_p = 1;
         f->p = hasnum ? v : 6.0;
         break;
+      case 'P':
+        /* moresampler-style normalisation degree: P100 = full (peak to half
+           scale), P0 = off, interpolated between. */
+        f->P = hasnum ? v : 100.0;
+        if (f->P > 100.0) f->P = 100.0;
+        if (f->P < 0.0) f->P = 0.0;
+        break;
       default:
         /* unknown single-letter flag: consume the letter and optional number */
         break;
@@ -234,4 +243,17 @@ void utau_parse_flags(const char* s, utau_flags_t* f) {
   if (f->At < -100.0) f->At = -100.0;
   if (f->Ao > 100.0) f->Ao = 100.0;
   if (f->Ao < -100.0) f->Ao = -100.0;
+  /* Host-side global formant offset (e.g. making a VB sound more mature
+     without retuning the ustx): AOTHERSSAMPLE_G=25 == adding g25 to every
+     note's flags.  Positive = darker / more adult, negative = brighter. */
+  {
+    const char* eg = getenv("AOTHERSSAMPLE_G");
+    if (eg && *eg) {
+      double dg = atof(eg);
+      f->has_g = 1;
+      f->g += dg;
+      if (f->g > 100.0) f->g = 100.0;
+      if (f->g < -100.0) f->g = -100.0;
+    }
+  }
 }
